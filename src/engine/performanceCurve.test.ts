@@ -5,17 +5,18 @@ import {
   alignLeaderCurves,
   buildRawNavSeries,
   computeLeader1yStats,
+  parseLedgerCashflows,
   simulateCopyPortfolioCurve,
 } from './performanceCurve';
 
 const DAY_MS = 24 * 3600 * 1000;
 
-test('buildRawNavSeries uses Modified Dietz TWR to strip large withdrawals and deposits', () => {
+test('buildRawNavSeries uses Modified Dietz TWR and fixes empty-wallet post-loss withdrawals', () => {
   const t0 = Date.UTC(2026, 0, 1);
   const avHistory: [number, string][] = [
     [t0, '500000'],
-    [t0 + 10 * DAY_MS, '50'], // huge $449,950 withdrawal + -$50k trading loss
-    [t0 + 20 * DAY_MS, '450050'], // huge $450k deposit back, 0 pnl
+    [t0 + 10 * DAY_MS, '50'], // withdrew ~$449,950 AFTER -$50k trading loss
+    [t0 + 20 * DAY_MS, '450050'], // deposited $450k back, 0 pnl
     [t0 + 30 * DAY_MS, '495055'], // +10% real profit
   ];
   const pnlHistory: [number, string][] = [
@@ -28,15 +29,54 @@ test('buildRawNavSeries uses Modified Dietz TWR to strip large withdrawals and d
   const series = buildRawNavSeries(avHistory, pnlHistory);
   assert.equal(series.length, 4);
   assert.equal(series[0].nav, 1.0);
-  // Step 1: dpnl=-50000, flow=-449950, dietzBase=500000 - 224975 = 275025, r = -50000/275025 ≈ -0.1818
-  assert.ok(series[1].nav > 0.75 && series[1].nav < 0.85);
-  // Step 2: prev.av=50 (<100) so r=0, nav stays stable despite 9000x av jump!
+  // Empty-out withdrawal guard: loss of -50k on 500k active equity => -10%, nav ≈ 0.90 (not inflated to -18.2%)
+  assert.ok(Math.abs(series[1].nav - 0.9) < 0.01);
+  // Step 2: 0 pnl -> nav stays stable despite av jumping from 50 to 450,050
   assert.equal(series[2].nav, series[1].nav);
   // Step 3: +10%
   assert.ok(Math.abs(series[3].nav / series[2].nav - 1.1) < 1e-4);
 });
 
-test('alignLeaderCurves interpolates TWR NAV so deposits do not inflate portfolio backtest', () => {
+test('botNav with initEquity/1.5 floor prevents residual low-balance phantom crashes', () => {
+  const startMs = Date.UTC(2026, 8, 1);
+  const endMs = startMs + 30 * DAY_MS;
+
+  // Simulate B_7f1e scenario: withdrew $80k down to $5k, then lost only -$4k
+  const stats = computeLeader1yStats({
+    address: B_ADDR,
+    name: 'B',
+    avHistory: [
+      [startMs, '85000'],
+      [startMs + 10 * DAY_MS, '5000'], // withdrew 80k
+      [startMs + 20 * DAY_MS, '1000'], // tiny -$4k trading loss
+      [endMs, '300000'], // deposited + made profit
+    ],
+    pnlHistory: [
+      [startMs, '250000'],
+      [startMs + 10 * DAY_MS, '250000'],
+      [startMs + 20 * DAY_MS, '246000'], // -$4k pnl
+      [endMs, '446000'], // +$200k pnl
+    ],
+    startMs,
+    endMs,
+    floorEquityUsd: 550_000,
+    ledgerCashflows: parseLedgerCashflows(
+      [
+        { time: startMs + 9 * DAY_MS, delta: { type: 'send', token: 'USDC', user: B_ADDR, destination: '0x0', amount: '80000' } },
+        { time: startMs + 22 * DAY_MS, delta: { type: 'deposit', usdc: '99000' } },
+      ],
+      B_ADDR
+    ),
+  });
+
+  // Raw TWR shows an ~80% crash on $5k shell, while Bot-Mapped floor caps loss at <2%
+  assert.ok(stats.maxDrawdownPct > 50);
+  assert.ok(stats.botMaxDrawdownPct < 2.0);
+  assert.equal(stats.totalPeriods, 3);
+  assert.equal(stats.winRatePct, Number(((2 / 3) * 100).toFixed(1)));
+});
+
+test('alignLeaderCurves supports bot and raw modes without deposit inflation', () => {
   const startMs = Date.UTC(2026, 0, 1);
   const endMs = startMs + 30 * DAY_MS;
 
@@ -51,13 +91,18 @@ test('alignLeaderCurves interpolates TWR NAV so deposits do not inflate portfoli
     ],
     pnlHistory: [
       [startMs, '100000'],
-      [startMs + 10 * DAY_MS, '100000'], // pure withdrawal, 0 pnl
-      [startMs + 20 * DAY_MS, '100000'], // pure deposit, 0 pnl
-      [endMs, '145000'], // +10% gain
+      [startMs + 10 * DAY_MS, '100000'],
+      [startMs + 20 * DAY_MS, '100000'],
+      [endMs, '145000'],
     ],
     startMs,
     endMs,
+    floorEquityUsd: 462000,
   });
+
+  // Assert 100% win rate when all 3 steps >= 0
+  assert.equal(leaderA.totalPeriods, 3);
+  assert.equal(leaderA.winRatePct, 100);
 
   const makeFlatOrGain = (addr: string, name: string, mult: number) =>
     computeLeader1yStats({
@@ -73,6 +118,7 @@ test('alignLeaderCurves interpolates TWR NAV so deposits do not inflate portfoli
       ],
       startMs,
       endMs,
+      floorEquityUsd: 100000,
     });
 
   const stats = [
@@ -82,19 +128,17 @@ test('alignLeaderCurves interpolates TWR NAV so deposits do not inflate portfoli
     makeFlatOrGain(E_ADDR, 'E', 1.5),
   ];
 
-  const timeline = alignLeaderCurves(stats, startMs, endMs);
-  assert.ok(timeline.length >= 2);
-  // Leader A final TWR return must be ~+10%, NOT inflated by 9000x av bounce
-  const lastRow = timeline[timeline.length - 1];
+  const timelineBot = alignLeaderCurves(stats, startMs, endMs, 'bot');
+  assert.ok(timelineBot.length >= 2);
+  const lastRow = timelineBot[timelineBot.length - 1];
   assert.ok(Math.abs(lastRow.returnPctByLeader[A_ADDR] - 10) < 0.5);
 
-  const sim = simulateCopyPortfolioCurve(timeline, {
+  const sim = simulateCopyPortfolioCurve(timelineBot, {
     initialCapitalUsd: 2000,
     mode: 'fleet_4core',
     rebalanceMode: 'dynamic_rebalance',
     applyFeeDrag: false,
   });
-  // Weighted return: 0.30*10% + 0.25*20% + 0.25*20% + 0.20*50% = 3 + 5 + 5 + 10 = ~23%
   assert.ok(sim.finalEquityUsd > 2400 && sim.finalEquityUsd < 2600);
 });
 
@@ -124,7 +168,6 @@ test('simulateCopyPortfolioCurve supports auto_hysteresis tier upgrades and mile
     },
   ];
 
-  // Start with $400 -> Tier 1 (100% A). After +50% on A -> $600 -> Tier 2 (33/34/33, no E).
   const sim = simulateCopyPortfolioCurve(timeline, {
     initialCapitalUsd: 400,
     mode: 'auto_hysteresis',
@@ -135,13 +178,11 @@ test('simulateCopyPortfolioCurve supports auto_hysteresis tier upgrades and mile
   assert.equal(sim.points[0].tier, 1);
   assert.equal(sim.points[0].weights[A_ADDR], 1.0);
   assert.equal(sim.points[1].portfolioEquityUsd, 600);
-  // Step 2 uses Tier 2 resolved from prevEquity=$600 (>= 500, < 1200)
   assert.equal(sim.points[2].tier, 2);
   assert.equal(sim.points[2].weights[E_ADDR], 0);
-  assert.equal(sim.reached2200Date, null); // final equity is ~1400
+  assert.equal(sim.reached2200Date, null);
   assert.equal(sim.reached3000Date, null);
 
-  // Start with $2,000 -> crosses $2,200, $3,000, $4,000
   const sim2000 = simulateCopyPortfolioCurve(timeline, {
     initialCapitalUsd: 2000,
     mode: 'fleet_4core',
@@ -152,3 +193,107 @@ test('simulateCopyPortfolioCurve supports auto_hysteresis tier upgrades and mile
   assert.equal(sim2000.reached3000Date, '2026-01-31');
   assert.equal(sim2000.reached4000Date, '2026-01-31');
 });
+
+test('mergePortfolioAllTimeWithMonth stitches high-res month seamlessly onto cumulative allTime PnL', async () => {
+  const { mergePortfolioAllTimeWithMonth } = await import('./performanceCurve');
+  const t0 = Date.UTC(2026, 0, 1);
+  const m0 = t0 + 30 * DAY_MS;
+  const end = m0 + 10 * DAY_MS;
+
+  const allAv: [number, string][] = [
+    [t0, '100000'],
+    [m0, '150000'],
+    [end, '175000'],
+  ];
+  const allPnl: [number, string][] = [
+    [t0, '20000'],
+    [m0, '70000'],
+    [end, '95000'],
+  ];
+  const monthAv: [number, string][] = [
+    [m0, '150000'],
+    [m0 + 5 * DAY_MS, '162000'],
+    [end, '175000'],
+  ];
+  const monthPnl: [number, string][] = [
+    [m0, '0'],
+    [m0 + 5 * DAY_MS, '12000'],
+    [end, '25000'],
+  ];
+
+  const merged = mergePortfolioAllTimeWithMonth(allAv, allPnl, monthAv, monthPnl);
+  assert.equal(merged.avHistory.length, 4);
+  assert.equal(Number(merged.pnlHistory[0][1]), 20000);
+  assert.equal(Number(merged.pnlHistory[1][1]), 70000);
+  assert.equal(Number(merged.pnlHistory[2][1]), 82000);
+  assert.equal(Number(merged.pnlHistory[3][1]), 95000);
+});
+
+test('extractDetailedLedgerEvents, monthlyStats, and clusterLedgerEventsForChart track inflows/outflows cleanly', async () => {
+  const { extractDetailedLedgerEvents, clusterLedgerEventsForChart } = await import(
+    './performanceCurve'
+  );
+  const startMs = Date.UTC(2026, 8, 1);
+  const endMs = startMs + 60 * DAY_MS;
+
+  const rawLedger = [
+    { time: startMs + 2 * DAY_MS, delta: { type: 'deposit', usdc: '50000' } },
+    { time: startMs + 3 * DAY_MS, delta: { type: 'send', token: 'USDC', user: '0xabc', destination: B_ADDR, amount: '20000' } },
+    { time: startMs + 25 * DAY_MS, delta: { type: 'withdraw', usdc: '35000' } },
+    { time: startMs + 26 * DAY_MS, delta: { type: 'deposit', usdc: '5' } }, // ignored dust < $10
+  ];
+
+  const detailed = extractDetailedLedgerEvents(rawLedger, B_ADDR, startMs, endMs);
+  assert.equal(detailed.length, 3);
+  assert.equal(detailed[0].direction, 'in');
+  assert.equal(detailed[0].label, '链上充值');
+  assert.equal(detailed[1].label, '钱包转入');
+  assert.equal(detailed[2].direction, 'out');
+  assert.equal(detailed[2].amountUsd, 35000);
+
+  const clusters = clusterLedgerEventsForChart(detailed, startMs, endMs);
+  assert.equal(clusters.length, 2);
+  assert.equal(clusters[0].totalInUsd, 70000);
+  assert.equal(clusters[0].events.length, 2);
+  assert.equal(clusters[1].totalOutUsd, 35000);
+
+  // Opposite direction transfers on consecutive days must NOT cancel each other out
+  const backToBack = extractDetailedLedgerEvents(
+    [
+      { time: startMs + 10 * DAY_MS, delta: { type: 'withdraw', usdc: '446000' } },
+      { time: startMs + 12 * DAY_MS, delta: { type: 'deposit', usdc: '425000' } },
+    ],
+    B_ADDR,
+    startMs,
+    endMs
+  );
+  const splitClusters = clusterLedgerEventsForChart(backToBack, startMs, endMs);
+  assert.equal(splitClusters.length, 2);
+  assert.equal(splitClusters[0].direction, 'out');
+  assert.equal(splitClusters[1].direction, 'in');
+
+  const stats = computeLeader1yStats({
+    address: B_ADDR,
+    name: 'B',
+    avHistory: [
+      [startMs, '100000'],
+      [startMs + 20 * DAY_MS, '180000'],
+      [endMs, '165000'],
+    ],
+    pnlHistory: [
+      [startMs, '10000'],
+      [startMs + 20 * DAY_MS, '20000'],
+      [endMs, '40000'],
+    ],
+    startMs,
+    endMs,
+    ledgerEvents: detailed,
+    floorEquityUsd: 100000,
+  });
+
+  assert.equal(stats.totalInflow1yUsd, 70000);
+  assert.equal(stats.totalOutflow1yUsd, 35000);
+  assert.equal(stats.netFlow1yUsd, 35000);
+  assert.ok(stats.monthlyStats.length >= 2);
+});
+

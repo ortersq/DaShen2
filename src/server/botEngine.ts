@@ -33,6 +33,9 @@ import {
 import {
   alignLeaderCurves,
   computeLeader1yStats,
+  extractDetailedLedgerEvents,
+  mergePortfolioAllTimeWithMonth,
+  parseLedgerCashflows,
   type Leader1yStats,
 } from '../engine/performanceCurve';
 import type {
@@ -2287,13 +2290,34 @@ export class HyperliquidCopyEngine {
     const leaders: Leader1yStats[] = await Promise.all(
       Object.values(LEADERS).map(async (cfg) => {
         try {
-          const port = await this.infoClient.portfolio({ user: cfg.address });
-          const allTime =
-            port.find(([k]) => k === 'allTime')?.[1] ??
-            port.find(([k]) => k === 'month')?.[1];
-          const avHistory = (allTime?.accountValueHistory ?? []) as [number, string | number][];
-          const pnlHistory = (allTime?.pnlHistory ?? []) as [number, string | number][];
-          const allTimeVolumeUsd = Number(allTime?.vlm ?? 0);
+          const [port, ledgerEvents] = await Promise.all([
+            this.infoClient.portfolio({ user: cfg.address }),
+            this.infoClient
+              .userNonFundingLedgerUpdates({
+                user: cfg.address,
+                startTime: startMs - 60 * 86400_000,
+              })
+              .catch(() => []),
+          ]);
+          const allTime = port.find(([k]) => k === 'allTime')?.[1];
+          const monthEntry = port.find(([k]) => k === 'month')?.[1];
+          const merged = mergePortfolioAllTimeWithMonth(
+            (allTime?.accountValueHistory ?? []) as [number, string | number][],
+            (allTime?.pnlHistory ?? []) as [number, string | number][],
+            (monthEntry?.accountValueHistory ?? []) as [number, string | number][],
+            (monthEntry?.pnlHistory ?? []) as [number, string | number][]
+          );
+          const avHistory = merged.avHistory;
+          const pnlHistory = merged.pnlHistory;
+          const allTimeVolumeUsd = Number((allTime ?? monthEntry)?.vlm ?? 0);
+          const rawLedger = (ledgerEvents ?? []) as (LedgerUpdateEvent & { time?: number })[];
+          const ledgerCashflows = parseLedgerCashflows(rawLedger, cfg.address);
+          const detailedLedgerEvents = extractDetailedLedgerEvents(
+            rawLedger,
+            cfg.address,
+            startMs - 10 * 86400_000,
+            endMs
+          );
           if (avHistory.length > 0) successCount += 1;
           return computeLeader1yStats({
             address: cfg.address,
@@ -2303,6 +2327,9 @@ export class HyperliquidCopyEngine {
             startMs,
             endMs,
             allTimeVolumeUsd,
+            ledgerCashflows,
+            ledgerEvents: detailedLedgerEvents,
+            floorEquityUsd: cfg.initEquity / ENGINE_CONSTANTS.MAX_RATIO_MULT,
           });
         } catch (err) {
           console.error(`Failed to fetch 1y portfolio for ${cfg.name}:`, err);
@@ -2314,6 +2341,7 @@ export class HyperliquidCopyEngine {
             startMs,
             endMs,
             allTimeVolumeUsd: 0,
+            floorEquityUsd: cfg.initEquity / ENGINE_CONSTANTS.MAX_RATIO_MULT,
           });
         }
       })
@@ -2323,7 +2351,8 @@ export class HyperliquidCopyEngine {
       throw new Error('无法从 Hyperliquid 拉取四位大神的 1 年历史净值序列，请稍后重试');
     }
 
-    const timeline = alignLeaderCurves(leaders, startMs, endMs);
+    const timeline = alignLeaderCurves(leaders, startMs, endMs, 'raw');
+    const timelineBot = alignLeaderCurves(leaders, startMs, endMs, 'bot');
     const result: LeaderPerformance1yResponse = {
       ok: true,
       cachedAt: now,
@@ -2332,6 +2361,7 @@ export class HyperliquidCopyEngine {
       endMs,
       leaders,
       timeline,
+      timelineBot,
     };
 
     this.performance1yCache = {

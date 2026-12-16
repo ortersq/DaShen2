@@ -166,5 +166,6 @@ export interface LeaderPerformance1yResponse {
   endMs: number;
   leaders: Leader1yStats[];
   timeline: AlignedTimelineRow[];
+  timelineBot?: AlignedTimelineRow[];
   error?: string;
 }

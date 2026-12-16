@@ -2,12 +2,13 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { A_ADDR, B_ADDR, C_ADDR, E_ADDR, LEADERS } from '../engine/copyLogic';
 import {
+  formatUtc8Date,
   simulateCopyPortfolioCurve,
   type CopySimulationOptions,
-  type Leader1yStats,
 } from '../engine/performanceCurve';
 import type { ConsoleStatus, LeaderPerformance1yResponse } from '../types/console';
 import { fmtSignedUsd, fmtUsd } from '../utils/format';
+import { LeaderCurveDetailCard, type LeaderViewMode } from './LeaderCurveDetailCard';
 
 interface PerformanceCurvesViewProps {
   token: string;
@@ -63,191 +64,6 @@ function formatAxisValue(val: number, unit: 'pct' | 'usd'): string {
   return formatCompactPct(val);
 }
 
-interface IndividualLeaderChartProps {
-  leader: Leader1yStats;
-  color: string;
-  role: string;
-  weightPct: number;
-}
-
-function IndividualLeaderCurveCard({
-  leader,
-  color,
-  role,
-  weightPct,
-}: IndividualLeaderChartProps) {
-  const gradId = useId();
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const pts = leader.points;
-
-  const width = 420;
-  const height = 164;
-  const padL = 50;
-  const padR = 12;
-  const padT = 14;
-  const padB = 26;
-  const innerW = width - padL - padR;
-  const innerH = height - padT - padB;
-
-  const { minY, maxY, coords, zeroY } = useMemo(() => {
-    if (pts.length === 0) {
-      return { minY: -20, maxY: 100, coords: [], zeroY: padT + innerH * 0.8 };
-    }
-    const vals = pts.map((p) => p.returnPct);
-    const actualMin = Math.min(...vals);
-    const rawMin = Math.min(0, actualMin);
-    const rawMax = Math.max(10, ...vals);
-    const span = rawMax - rawMin || 10;
-    const min = actualMin >= 0 ? 0 : rawMin - Math.min(span * 0.08, Math.abs(actualMin) * 0.25 + 5);
-    const max = rawMax + span * 0.08;
-
-    const toX = (i: number) =>
-      pts.length > 1 ? padL + (i / (pts.length - 1)) * innerW : padL + innerW / 2;
-    const toY = (v: number) => padT + ((max - v) / (max - min)) * innerH;
-
-    return {
-      minY: min,
-      maxY: max,
-      coords: pts.map((p, i) => ({ x: toX(i), y: toY(p.returnPct), pt: p })),
-      zeroY: toY(0),
-    };
-  }, [pts, innerH, innerW]);
-
-  const activePoint =
-    hoverIdx !== null && coords[hoverIdx]
-      ? coords[hoverIdx]
-      : coords.length > 0
-        ? coords[coords.length - 1]
-        : null;
-
-  const linePath =
-    coords.length > 0
-      ? coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ')
-      : '';
-
-  const areaPath =
-    coords.length > 1
-      ? `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${(padT + innerH).toFixed(1)} L${coords[0].x.toFixed(1)},${(padT + innerH).toFixed(1)} Z`
-      : '';
-
-  const yTicks = [maxY, (maxY + minY) / 2, minY];
-
-  return (
-    <div className="bg-[#101622] border border-white/10 rounded-xl p-5 flex flex-col gap-4">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span
-              className="w-2.5 h-2.5 rounded-sm shrink-0"
-              style={{ backgroundColor: color }}
-              aria-hidden="true"
-            />
-            <h3 className="text-sm font-semibold text-white truncate">{leader.name}</h3>
-          </div>
-          <div className="text-xs text-slate-400 mt-1">
-            {role} · 当前跟仓配比 {weightPct.toFixed(0)}%
-          </div>
-        </div>
-        <div className="text-right font-mono tabular-nums shrink-0">
-          <div className={`text-sm font-bold ${leader.return1yPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-            {formatCompactPct(leader.return1yPct)}
-          </div>
-          <div className="text-[11px] text-slate-400">
-            回撤 -{leader.maxDrawdownPct.toFixed(1)}%
-          </div>
-        </div>
-      </div>
-
-      {/* SVG Chart */}
-      <div className="relative select-none">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-auto overflow-visible"
-          role="img"
-          aria-label={`${leader.name} 一年收益曲线`}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          <defs>
-            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={color} stopOpacity="0.25" />
-              <stop offset="100%" stopColor={color} stopOpacity="0.01" />
-            </linearGradient>
-          </defs>
-
-          {yTicks.map((val, i) => {
-            const y = padT + ((maxY - val) / (maxY - minY)) * innerH;
-            return (
-              <g key={i}>
-                <line
-                  x1={padL}
-                  x2={width - padR}
-                  y1={y}
-                  y2={y}
-                  stroke="rgba(255,255,255,0.06)"
-                  strokeWidth="1"
-                />
-                <text
-                  x={padL - 6}
-                  y={y + 3}
-                  textAnchor="end"
-                  fill="#94a3b8"
-                  fontSize="10"
-                  className="font-mono"
-                >
-                  {formatCompactPct(val)}
-                </text>
-              </g>
-            );
-          })}
-
-          <path d={areaPath} fill={`url(#${gradId})`} />
-          <path
-            d={linePath}
-            fill="none"
-            stroke={color}
-            strokeWidth="2"
-            strokeLinejoin="round"
-          />
-
-          {activePoint && (
-            <circle
-              cx={activePoint.x}
-              cy={activePoint.y}
-              r="4.5"
-              fill={color}
-              stroke="#101622"
-              strokeWidth="1.5"
-            />
-          )}
-
-          {/* Hover hit targets */}
-          {coords.map((c, idx) => {
-            const colW = innerW / Math.max(1, coords.length - 1);
-            return (
-              <rect
-                key={idx}
-                x={Math.max(padL, c.x - colW / 2)}
-                y={padT}
-                width={Math.max(4, colW)}
-                height={innerH}
-                fill="transparent"
-                onMouseEnter={() => setHoverIdx(idx)}
-              />
-            );
-          })}
-        </svg>
-      </div>
-
-      {/* Hover Footer Info */}
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] font-mono tabular-nums text-slate-400 pt-2 border-t border-white/6">
-        <span className="whitespace-nowrap">日期: <strong className="text-white">{activePoint?.pt.date ?? '--'}</strong></span>
-        <span className="whitespace-nowrap">收益: <strong className={activePoint && activePoint.pt.returnPct >= 0 ? 'text-emerald-400' : 'text-red-400'}>{activePoint ? formatCompactPct(activePoint.pt.returnPct) : '--'}</strong></span>
-        <span className="whitespace-nowrap">净利: <strong className="text-white">{activePoint ? fmtSignedUsd(activePoint.pt.pnl) : '--'}</strong></span>
-      </div>
-    </div>
-  );
-}
-
 export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewProps) {
   const [data, setData] = useState<LeaderPerformance1yResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -258,6 +74,8 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
       ? Math.round(status.account.equity ?? 2000)
       : null;
 
+  const [leaderViewMode, setLeaderViewMode] = useState<LeaderViewMode>('bot');
+  const [useProtectedScale, setUseProtectedScale] = useState<boolean>(true);
   const [initialCapital, setInitialCapital] = useState<number>(configuredEquity ?? 2000);
   const [simMode, setSimMode] = useState<CopySimulationOptions['mode']>('fleet_4core');
   const [rebalanceMode, setRebalanceMode] =
@@ -276,6 +94,7 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const mainGradId = useId();
+  const mainClipId = useId();
   const ddGradId = useId();
 
   const fetchPerformance = useCallback(
@@ -311,9 +130,17 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
     void fetchPerformance(false);
   }, [fetchPerformance]);
 
+  const activeTimeline = useMemo(() => {
+    if (!data) return [];
+    if (useProtectedScale && data.timelineBot && data.timelineBot.length > 0) {
+      return data.timelineBot;
+    }
+    return data.timeline;
+  }, [data, useProtectedScale]);
+
   const simResult = useMemo(() => {
-    if (!data || data.timeline.length === 0) return null;
-    return simulateCopyPortfolioCurve(data.timeline, {
+    if (activeTimeline.length === 0) return null;
+    return simulateCopyPortfolioCurve(activeTimeline, {
       initialCapitalUsd: initialCapital,
       mode: simMode,
       customWeights: customPcts,
@@ -321,7 +148,7 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
       applyFeeDrag,
       monthlyFeeDragPct: 1.45,
     });
-  }, [data, initialCapital, simMode, customPcts, rebalanceMode, applyFeeDrag]);
+  }, [activeTimeline, initialCapital, simMode, customPcts, rebalanceMode, applyFeeDrag]);
 
   const activeWeightMap = useMemo<Record<string, number>>(() => {
     if (simMode === 'dual') {
@@ -353,16 +180,35 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
     return { [A_ADDR]: 30, [B_ADDR]: 25, [C_ADDR]: 25, [E_ADDR]: 20 };
   }, [simMode, customPcts, simResult]);
 
-  // Main synthesized chart geometry
+  const { globalMinT, globalMaxT } = useMemo(() => {
+    if (!data || data.leaders.length === 0) {
+      const now = Date.now();
+      return { globalMinT: now - 365 * 86400_000, globalMaxT: now };
+    }
+    let minT = Infinity;
+    let maxT = -Infinity;
+    for (const l of data.leaders) {
+      for (const p of l.points) {
+        if (p.t < minT) minT = p.t;
+        if (p.t > maxT) maxT = p.t;
+      }
+    }
+    return {
+      globalMinT: Number.isFinite(minT) ? minT : data.startMs,
+      globalMaxT: Number.isFinite(maxT) ? maxT : data.endMs,
+    };
+  }, [data]);
+
+  // Main synthesized chart geometry (strictly time-linear X axis)
   const chartGeom = useMemo(() => {
     const pts = simResult?.points ?? [];
     const width = 980;
-    const mainH = 300;
+    const mainH = 308;
     const ddH = 88;
-    const padL = 74;
+    const padL = 76;
     const padR = 20;
     const padT = 18;
-    const padB = 26;
+    const padB = 28;
     const innerW = width - padL - padR;
     const innerH = mainH - padT - padB;
 
@@ -378,9 +224,14 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
         innerW,
         innerH,
         pts: [],
+        tMin: 0,
+        tMax: 1,
         yTicks: [] as number[],
+        xCoords: [] as number[],
+        xTicks: [] as { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[],
         toX: () => padL,
         toY: () => padT,
+        zeroRefY: null as number | null,
         portPath: '',
         portArea: '',
         overlayPaths: {} as Record<string, string>,
@@ -389,6 +240,13 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
         ddMin: -30,
       };
     }
+
+    const tMin = pts[0].t;
+    const tMax = pts[pts.length - 1].t;
+    const tSpan = Math.max(1, tMax - tMin);
+    const toXTs = (t: number) => padL + ((t - tMin) / tSpan) * innerW;
+    const xCoords = pts.map((p) => toXTs(p.t));
+    const toX = (i: number) => xCoords[i] ?? padL;
 
     const transformVal = (rawVal: number): number => {
       if (!useLogScale) return rawVal;
@@ -417,31 +275,36 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
     const rawMin = Math.min(yUnit === 'usd' ? Math.min(initialCapital * 0.9, actualMin) : 0, actualMin);
     const rawMax = Math.max(yUnit === 'usd' ? initialCapital * 1.1 : 20, ...allRawVals);
 
-    const tMin = transformVal(rawMin);
-    const tMax = transformVal(rawMax);
-    const tSpan = tMax - tMin || 1;
-    let yLo = tMin - tSpan * 0.06;
+    const tMinY = transformVal(rawMin);
+    const tMaxY = transformVal(rawMax);
+    const tSpanY = tMaxY - tMinY || 1;
+    let yLo = tMinY - tSpanY * 0.06;
     if (!useLogScale) {
       if (yUnit === 'usd') {
-        yLo = Math.max(0, tMin - Math.min(tSpan * 0.04, initialCapital * 0.1));
+        yLo = Math.max(0, tMinY - Math.min(tSpanY * 0.04, initialCapital * 0.1));
       } else if (actualMin >= 0) {
         yLo = 0;
       } else {
-        yLo = tMin - Math.min(tSpan * 0.06, Math.abs(actualMin) * 0.25 + 5);
+        yLo = tMinY - Math.min(tSpanY * 0.05, Math.abs(actualMin) * 0.15 + 0.8);
       }
     }
-    const yHi = tMax + tSpan * 0.08;
+    const yHi = tMaxY + tSpanY * 0.08;
 
-    const toX = (i: number) => padL + (i / (pts.length - 1)) * innerW;
     const toY = (rawVal: number) => {
       const tv = transformVal(rawVal);
       return padT + ((yHi - tv) / (yHi - yLo)) * innerH;
     };
 
+    const breakevenVal = yUnit === 'usd' ? initialCapital : 0;
+    const rawBreakevenY = toY(breakevenVal);
+    const zeroRefY =
+      rawBreakevenY > padT + 4 && rawBreakevenY < padT + innerH - 4 ? rawBreakevenY : null;
+    const baselineY = Math.max(padT, Math.min(padT + innerH, rawBreakevenY));
+
     const portPath = pts
       .map((p, i) => `${i === 0 ? 'M' : 'L'}${toX(i).toFixed(1)},${toY(getPortRaw(p)).toFixed(1)}`)
       .join(' ');
-    const portArea = `${portPath} L${toX(pts.length - 1).toFixed(1)},${(padT + innerH).toFixed(1)} L${toX(0).toFixed(1)},${(padT + innerH).toFixed(1)} Z`;
+    const portArea = `${portPath} L${toX(pts.length - 1).toFixed(1)},${baselineY.toFixed(1)} L${toX(0).toFixed(1)},${baselineY.toFixed(1)} Z`;
 
     const overlayPaths: Record<string, string> = {};
     if (showOverlayLeaders) {
@@ -468,6 +331,17 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
       }
     }
 
+    const xTicks: { x: number; label: string; anchor: 'start' | 'middle' | 'end' }[] = [
+      0, 0.25, 0.5, 0.75, 1,
+    ].map((frac) => {
+      const ts = tMin + frac * tSpan;
+      return {
+        x: padL + frac * innerW,
+        label: formatUtc8Date(ts),
+        anchor: frac === 0 ? 'start' : frac === 1 ? 'end' : 'middle',
+      };
+    });
+
     const ddMax = Math.max(5, ...pts.map((p) => p.drawdownPct));
     const ddTop = 8;
     const ddInnerH = ddH - 22;
@@ -489,9 +363,14 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
       innerW,
       innerH,
       pts,
+      tMin,
+      tMax,
       yTicks,
+      xCoords,
+      xTicks,
       toX,
       toY,
+      zeroRefY,
       portPath,
       portArea,
       overlayPaths,
@@ -509,8 +388,7 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
         : null;
   const activeSimPoint = activeSimIdx !== null ? chartGeom.pts[activeSimIdx] : null;
 
-  const customSum =
-    Object.values(customPcts).reduce((a, b) => a + Math.max(0, b), 0);
+  const customSum = Object.values(customPcts).reduce((a, b) => a + Math.max(0, b), 0);
 
   return (
     <div className="space-y-6">
@@ -521,7 +399,8 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
             四位大神 1 年真实收益曲线 & 按比例跟仓合成回测
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            直连 Hyperliquid allTime 净值与累计盈亏序列 · Modified Dietz TWR 剔除大神自身充提干扰
+            直连 Hyperliquid <code className="font-mono">portfolio.allTime</code> 拼接近 30 天{' '}
+            <code className="font-mono">month</code> 高频曲线与链上充提账本，每位大神独立大图全维展示
             {data?.cachedAtStr ? ` · 数据快照 ${data.cachedAtStr}` : ''}
           </p>
         </div>
@@ -532,7 +411,7 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
           className="px-3.5 py-2 rounded-lg bg-[#101622] hover:bg-white/5 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          {loading ? '正在拉取 1 年数据...' : '强制刷新 1 年曲线'}
+          {loading ? '正在拉取 1 年高精数据...' : '强制刷新 1 年曲线'}
         </button>
       </div>
 
@@ -546,30 +425,61 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
       )}
 
       {loading && !data ? (
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-            {[0, 1, 2, 3].map((i) => (
-              <div
-                key={i}
-                className="h-72 bg-[#101622] border border-white/10 rounded-xl animate-pulse"
-              />
-            ))}
-          </div>
+        <div className="space-y-5">
+          {[0, 1, 2, 3].map((i) => (
+            <div
+              key={i}
+              className="h-[480px] bg-[#101622] border border-white/10 rounded-xl animate-pulse"
+            />
+          ))}
           <div className="h-[460px] bg-[#101622] border border-white/10 rounded-xl animate-pulse" />
         </div>
       ) : data ? (
         <>
-          {/* Section 1: Four Individual 1-Year Leader Curves */}
-          <section className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-white">
-                01. 四位大神各自 1 年真实收益曲线（独立视角）
-              </h3>
-              <span className="text-xs text-slate-400 font-mono tabular-nums">
-                区间 {data.leaders[0]?.startDate} ~ {data.leaders[0]?.endDate}（365 天）
-              </span>
+          {/* Section 1: Four Individual Full-Width Stacked 1-Year Leader Curves */}
+          <section className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  01. 四位大神各自 1 年高精度真实收益曲线与充提全记录（单核独立大图）
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {leaderViewMode === 'bot'
+                    ? '跟单风控映射：叠加本引擎 initEquity/1.5 分母保护与充提校准，消除大神大额提盈后小余额导致的假性暴跌/暴涨'
+                    : leaderViewMode === 'pnl'
+                      ? '累计实盘盈亏 ($)：展示纯交易净盈亏走势（不受充提余数分母缩放影响），可直接核对各月赚赔与真实充提金额'
+                      : '账户裸 TWR (%)：已按精确充提时间戳校准 Modified Dietz（注：大神大额提现后若留小额余钱交易，裸 TWR 会被极小分母放大）'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1 p-1 bg-[#101622] border border-white/10 rounded-lg text-xs">
+                  {(
+                    [
+                      { id: 'bot', label: '跟单风控映射 (%)' },
+                      { id: 'pnl', label: '累计实盘盈亏 ($)' },
+                      { id: 'raw', label: '账户裸 TWR (%)' },
+                    ] as const
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setLeaderViewMode(m.id)}
+                      className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
+                        leaderViewMode === m.id
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
+                  {formatUtc8Date(globalMinT)} ~ {formatUtc8Date(globalMaxT)}（365 天）
+                </span>
+              </div>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+            <div className="space-y-6">
               {data.leaders.map((leader) => {
                 const meta = LEADER_META[leader.address] ?? {
                   short: leader.name,
@@ -578,12 +488,15 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
                   defaultPct: 0,
                 };
                 return (
-                  <IndividualLeaderCurveCard
+                  <LeaderCurveDetailCard
                     key={leader.address}
                     leader={leader}
                     color={meta.color}
                     role={meta.role}
                     weightPct={activeWeightMap[leader.address] ?? meta.defaultPct}
+                    viewMode={leaderViewMode}
+                    globalMinT={globalMinT}
+                    globalMaxT={globalMaxT}
                   />
                 );
               })}
@@ -722,8 +635,19 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
                   </div>
                 </div>
 
-                {/* Rebalance + Fee */}
+                {/* Rebalance + Fee + Protection Floor */}
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setUseProtectedScale((v) => !v)}
+                    className={`px-2.5 py-1.5 rounded-md border whitespace-nowrap transition-colors ${
+                      useProtectedScale
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                        : 'bg-[#090d14] border-white/10 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {useProtectedScale ? '分母保护: 已开启 (initEq/1.5)' : '分母保护: 已关闭 (裸TWR)'}
+                  </button>
                   <button
                     type="button"
                     onClick={() =>
@@ -861,7 +785,7 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
                   <span>
                     当时回撤{' '}
                     <strong className="text-red-400">
-                      {activeSimPoint ? `${activeSimPoint.drawdownPct.toFixed(1)}%` : '--'}
+                      {activeSimPoint ? `-${activeSimPoint.drawdownPct.toFixed(1)}%` : '--'}
                     </strong>
                   </span>
                 </div>
@@ -884,7 +808,7 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
               <div className="space-y-2 select-none">
                 <svg
                   viewBox={`0 0 ${chartGeom.width} ${chartGeom.mainH}`}
-                  className="w-full h-auto overflow-visible"
+                  className="w-full h-auto overflow-hidden"
                   role="img"
                   aria-label="合成按比例跟仓一年收益曲线"
                   onMouseLeave={() => setHoverIdx(null)}
@@ -894,6 +818,14 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
                       <stop offset="0%" stopColor="#10b981" stopOpacity="0.26" />
                       <stop offset="100%" stopColor="#10b981" stopOpacity="0.01" />
                     </linearGradient>
+                    <clipPath id={mainClipId}>
+                      <rect
+                        x={chartGeom.padL - 2}
+                        y={chartGeom.padT - 4}
+                        width={chartGeom.innerW + 4}
+                        height={chartGeom.innerH + 8}
+                      />
+                    </clipPath>
                   </defs>
 
                   {chartGeom.yTicks.map((val, i) => {
@@ -922,27 +854,41 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
                     );
                   })}
 
-                  {showOverlayLeaders &&
-                    [A_ADDR, B_ADDR, C_ADDR, E_ADDR].map((addr) => (
-                      <path
-                        key={addr}
-                        d={chartGeom.overlayPaths[addr]}
-                        fill="none"
-                        stroke={LEADER_META[addr].color}
-                        strokeWidth="1.5"
-                        strokeOpacity="0.75"
-                        strokeDasharray="4 2"
-                      />
-                    ))}
+                  {chartGeom.zeroRefY !== null && (
+                    <line
+                      x1={chartGeom.padL}
+                      x2={chartGeom.width - chartGeom.padR}
+                      y1={chartGeom.zeroRefY}
+                      y2={chartGeom.zeroRefY}
+                      stroke="rgba(148,163,184,0.35)"
+                      strokeDasharray="4 4"
+                      strokeWidth="1"
+                    />
+                  )}
 
-                  <path d={chartGeom.portArea} fill={`url(#${mainGradId})`} />
-                  <path
-                    d={chartGeom.portPath}
-                    fill="none"
-                    stroke="#10b981"
-                    strokeWidth="2.5"
-                    strokeLinejoin="round"
-                  />
+                  <g clipPath={`url(#${mainClipId})`}>
+                    {showOverlayLeaders &&
+                      [A_ADDR, B_ADDR, C_ADDR, E_ADDR].map((addr) => (
+                        <path
+                          key={addr}
+                          d={chartGeom.overlayPaths[addr]}
+                          fill="none"
+                          stroke={LEADER_META[addr].color}
+                          strokeWidth="1.5"
+                          strokeOpacity="0.75"
+                          strokeDasharray="4 2"
+                        />
+                      ))}
+
+                    <path d={chartGeom.portArea} fill={`url(#${mainGradId})`} />
+                    <path
+                      d={chartGeom.portPath}
+                      fill="none"
+                      stroke="#10b981"
+                      strokeWidth="2.5"
+                      strokeLinejoin="round"
+                    />
+                  </g>
 
                   {activeSimIdx !== null && activeSimPoint && (
                     <>
@@ -970,36 +916,34 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
                     </>
                   )}
 
-                  {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-                    const idx = Math.min(
-                      chartGeom.pts.length - 1,
-                      Math.round(frac * (chartGeom.pts.length - 1))
-                    );
-                    const p = chartGeom.pts[idx];
-                    if (!p) return null;
-                    return (
-                      <text
-                        key={frac}
-                        x={chartGeom.toX(idx)}
-                        y={chartGeom.mainH - 6}
-                        textAnchor={frac === 0 ? 'start' : frac === 1 ? 'end' : 'middle'}
-                        fill="#64748b"
-                        fontSize="11"
-                        className="font-mono"
-                      >
-                        {p.date}
-                      </text>
-                    );
-                  })}
+                  {chartGeom.xTicks.map((tk, i) => (
+                    <text
+                      key={i}
+                      x={tk.x}
+                      y={chartGeom.mainH - 6}
+                      textAnchor={tk.anchor}
+                      fill="#64748b"
+                      fontSize="11"
+                      className="font-mono"
+                    >
+                      {tk.label}
+                    </text>
+                  ))}
 
                   {chartGeom.pts.map((p, idx) => {
-                    const colW = chartGeom.innerW / Math.max(1, chartGeom.pts.length - 1);
+                    const currX = chartGeom.toX(idx);
+                    const left =
+                      idx === 0 ? chartGeom.padL : (chartGeom.toX(idx - 1) + currX) / 2;
+                    const right =
+                      idx === chartGeom.pts.length - 1
+                        ? chartGeom.padL + chartGeom.innerW
+                        : (currX + chartGeom.toX(idx + 1)) / 2;
                     return (
                       <rect
-                        key={p.t}
-                        x={Math.max(chartGeom.padL, chartGeom.toX(idx) - colW / 2)}
+                        key={`${p.t}-${idx}`}
+                        x={left}
                         y={chartGeom.padT}
-                        width={Math.max(4, colW)}
+                        width={Math.max(2, right - left)}
                         height={chartGeom.innerH}
                         fill="transparent"
                         onMouseEnter={() => setHoverIdx(idx)}
@@ -1102,7 +1046,9 @@ export function PerformanceCurvesView({ token, status }: PerformanceCurvesViewPr
                 </div>
               </div>
               <p className="text-[11px] text-slate-500 leading-relaxed">
-                说明：四位大神单核曲线依据 Hyperliquid 主网公开 <code className="font-mono">portfolio.allTime</code> 过去 365 天净值与累计盈亏，使用 Modified Dietz 时间加权公式剥离外部充提影响后计算；实盘中本引擎另设有 <code className="font-mono">initEquity / 1.5</code> 分母保护、$10.5 最小下单门槛及动态杠杆封顶，历史模拟收益不代表未来实盘保障。
+                说明：依据 Hyperliquid 主网公开 <code className="font-mono">portfolio.allTime</code> 与{' '}
+                <code className="font-mono">userNonFundingLedgerUpdates</code> 过去 365 天充提流水，按精确时间加权 Modified Dietz
+                算法剥离充提干扰；默认开启本引擎实盘 <code className="font-mono">initEquity / 1.5</code> 分母保护，防止大神提盈余钱交易造成的超比例放大或假性暴跌，历史回测不代表未来实盘收益。
               </p>
             </section>
           )}
